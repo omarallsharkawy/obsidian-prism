@@ -2253,6 +2253,45 @@ function buildRelaunchDialogCopy(lang = 'auto') {
   };
 }
 
+function hydrateLinuxGuiEnv(baseEnv, explicitEnv = false) {
+  const out = { ...(baseEnv || process.env) };
+  if (explicitEnv || process.platform !== 'linux') return out;
+  const hasDisplay = Boolean(
+    (typeof out.DISPLAY === 'string' && out.DISPLAY.trim()) ||
+      (typeof out.WAYLAND_DISPLAY === 'string' && out.WAYLAND_DISPLAY.trim())
+  );
+  if (hasDisplay) return out;
+  try {
+    const raw = execFileSync('systemctl', ['--user', 'show-environment'], {
+      encoding: 'utf8',
+      timeout: 1500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const wanted = new Set([
+      'DISPLAY',
+      'WAYLAND_DISPLAY',
+      'DBUS_SESSION_BUS_ADDRESS',
+      'XDG_CURRENT_DESKTOP',
+      'XDG_SESSION_TYPE',
+      'XDG_SESSION_DESKTOP',
+      'XDG_RUNTIME_DIR',
+      'NIRI_SOCKET',
+      'HYPRLAND_INSTANCE_SIGNATURE',
+      'SWAYSOCK',
+    ]);
+    for (const line of String(raw || '').split(/\r?\n/)) {
+      const idx = line.indexOf('=');
+      if (idx <= 0) continue;
+      const key = line.slice(0, idx).trim();
+      const val = line.slice(idx + 1);
+      if (wanted.has(key) && val && !out[key]) {
+        out[key] = val;
+      }
+    }
+  } catch {}
+  return out;
+}
+
 function promptUserForHostRelaunch(opts = {}) {
   const copy = buildRelaunchDialogCopy(opts.lang || 'auto');
   if (typeof opts.dialogHook === 'function') {
@@ -2260,7 +2299,8 @@ function promptUserForHostRelaunch(opts = {}) {
   }
   const effectivePlatform = opts.platformOverride || process.platform;
   const execFn = typeof opts.execFileFn === 'function' ? opts.execFileFn : execFile;
-  const env = opts.env || process.env;
+  const hasExplicitEnv = Boolean(opts.env);
+  const env = effectivePlatform === 'linux' ? hydrateLinuxGuiEnv(opts.env || process.env, hasExplicitEnv) : (opts.env || process.env);
   return new Promise((resolve) => {
     if (effectivePlatform === 'win32') {
       execFn(
@@ -2348,7 +2388,34 @@ function promptUserForHostRelaunch(opts = {}) {
             ],
             { encoding: 'utf8', timeout: 120000, env },
             (kdialogErr) => {
-              resolve(!kdialogErr);
+              if (!kdialogErr) {
+                resolve(true);
+                return;
+              }
+              if (kdialogErr.code !== 'ENOENT') {
+                resolve(false);
+                return;
+              }
+              execFn(
+                'notify-send',
+                [
+                  '--app-name=Obsidian Prism',
+                  '--urgency=normal',
+                  '--expire-time=60000',
+                  `--action=relaunch=${copy.relaunchBtn}`,
+                  `--action=later=${copy.laterBtn}`,
+                  copy.title,
+                  copy.body,
+                ],
+                { encoding: 'utf8', timeout: 70000, env },
+                (notifyErr, stdout) => {
+                  if (notifyErr) {
+                    resolve(false);
+                    return;
+                  }
+                  resolve(String(stdout || '').trim() === 'relaunch');
+                }
+              );
             }
           );
         }
@@ -2500,11 +2567,14 @@ const LINUX_DETACHED_RELAUNCH_SH = [
   'exe_path="$2"',
   'unset ELECTRON_RUN_AS_NODE',
   'resolve_exe() {',
+  '  case "$exe_path" in',
+  '    /tmp/appimage_extracted_*|/tmp/.mount_*) exe_path="" ;;',
+  '  esac',
   '  if [ -n "$exe_path" ] && [ -x "$exe_path" ]; then',
   '    printf \'%s\\n\' "$exe_path"',
   '    return 0',
   '  fi',
-  '  for cand in "/usr/share/antigravity/antigravity" "/opt/Antigravity/antigravity" "/usr/bin/antigravity" "$HOME/.local/bin/antigravity"; do',
+  '  for cand in "$HOME/.local/bin/antigravity" "$HOME/.local/opt/Antigravity.AppImage" "/usr/share/antigravity/antigravity" "/opt/Antigravity/antigravity" "/usr/bin/antigravity"; do',
   '    if [ -x "$cand" ]; then',
   '      printf \'%s\\n\' "$cand"',
   '      return 0',
@@ -2516,9 +2586,20 @@ const LINUX_DETACHED_RELAUNCH_SH = [
   '  fi',
   '  return 1',
   '}',
-  'kill -TERM "$target_pid" >/dev/null 2>&1 || true',
   'xdg_cfg="${XDG_CONFIG_HOME:-$HOME/.config}"',
   'lock_file="$xdg_cfg/Antigravity/SingletonLock"',
+  'signal_host_term() {',
+  '  kill -TERM "$target_pid" >/dev/null 2>&1 || true',
+  '  if [ -L "$lock_file" ]; then',
+  '    link_dest="$(readlink "$lock_file" 2>/dev/null || true)"',
+  '    lock_pid="${link_dest##*-}"',
+  '    case "$lock_pid" in',
+  '      \'\'|*[!0-9]*) ;;',
+  '      *) if [ "$lock_pid" != "$target_pid" ]; then kill -TERM "$lock_pid" >/dev/null 2>&1 || true; fi ;;',
+  '    esac',
+  '  fi',
+  '}',
+  'signal_host_term',
   'i=0',
   'exited=0',
   'while [ "$i" -lt 120 ]; do',
@@ -2536,7 +2617,7 @@ const LINUX_DETACHED_RELAUNCH_SH = [
   '    lock_alive=1',
   '  fi',
   '  if [ "$main_alive" -eq 0 ] && [ "$lock_alive" -eq 0 ]; then exited=1; break; fi',
-  '  if [ "$i" -eq 40 ] && [ "$main_alive" -eq 1 ]; then kill -TERM "$target_pid" >/dev/null 2>&1 || true; fi',
+  '  if [ "$i" -eq 40 ] && { [ "$main_alive" -eq 1 ] || [ "$lock_alive" -eq 1 ]; }; then signal_host_term; fi',
   '  sleep 0.25',
   '  i=$((i + 1))',
   'done',
@@ -2551,6 +2632,9 @@ const LINUX_DETACHED_RELAUNCH_SH = [
   'fi',
   'launch_exe="$(resolve_exe || true)"',
   'if [ -z "$launch_exe" ]; then exit 0; fi',
+  'case "$launch_exe" in',
+  '  *.AppImage|*.appimage) export APPIMAGE_EXTRACT_AND_RUN=1 ;;',
+  'esac',
   'nohup "$launch_exe" --remote-debugging-port=0 >/dev/null 2>&1 </dev/null &',
 ].join('\n');
 
@@ -2633,7 +2717,7 @@ function spawnDetachedHostRelaunchHelper(task, opts = {}) {
 
   if (effectivePlatform === 'linux') {
     const exePath = String(task.exePath || '').trim();
-    const cleanEnv = { ...(opts.env || process.env) };
+    const cleanEnv = hydrateLinuxGuiEnv(opts.env || process.env, Boolean(opts.env));
     delete cleanEnv.ELECTRON_RUN_AS_NODE;
     const child = spawnFn('/bin/sh', ['-c', LINUX_DETACHED_RELAUNCH_SH, '--', String(hostPid), exePath], {
       detached: true,

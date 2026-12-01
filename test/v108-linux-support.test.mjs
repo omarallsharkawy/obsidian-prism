@@ -416,7 +416,31 @@ test('promptUserForHostRelaunch Linux branch supports zenity, kdialog fallback, 
   );
   assert.ok(callsFallback[1].args.includes('--yesno'));
 
-  // 5. Both zenity and kdialog missing -> returns false safely
+  // 5. zenity & kdialog ENOENT -> falls back to notify-send --action=relaunch
+  const callsNotify = [];
+  const notifyOk = await cdp.promptUserForHostRelaunch({
+    platformOverride: 'linux',
+    lang: 'ar',
+    env: { WAYLAND_DISPLAY: 'wayland-1' },
+    execFileFn: (file, args, _opts, cb) => {
+      callsNotify.push({ file, args });
+      if (file === 'zenity' || file === 'kdialog') {
+        const err = new Error('not found');
+        err.code = 'ENOENT';
+        cb(err, '');
+        return;
+      }
+      cb(null, 'relaunch\n');
+    },
+  });
+  assert.equal(notifyOk, true);
+  assert.deepEqual(
+    callsNotify.map((c) => c.file),
+    ['zenity', 'kdialog', 'notify-send']
+  );
+  assert.ok(callsNotify[2].args.some((a) => a.startsWith('--action=relaunch=')));
+
+  // 6. All dialog tools missing -> returns false safely
   const bothMissing = await cdp.promptUserForHostRelaunch({
     platformOverride: 'linux',
     env: { DISPLAY: ':0' },

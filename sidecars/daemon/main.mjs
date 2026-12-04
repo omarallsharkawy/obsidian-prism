@@ -11082,7 +11082,12 @@ export class PrismDaemon {
     const hadBackoff = Boolean(this._shortcutAllClean || this._lastShortcutCheckAt > 0);
     this._shortcutAllClean = false;
     this._lastShortcutCheckAt = 0;
-    if (reason && hadBackoff) {
+    const isRepeatIdleReason =
+      (reason === 'no-port' || reason === 'port-unreachable') && this._lastShortcutResetReason === reason;
+    if (reason) {
+      this._lastShortcutResetReason = reason;
+    }
+    if (reason && hadBackoff && !isRepeatIdleReason) {
       this.log(`[shortcut-guard] Reset shortcut backoff (${reason})`);
     }
   }
@@ -11218,18 +11223,34 @@ export class PrismDaemon {
 
     this._promptInFlight = true;
     try {
-      if (typeof this.cdp.recordRelaunchPromptState === 'function') {
-        this.cdp.recordRelaunchPromptState(this.rootDir, host.pid, host.startMs, 'prompted', extraDirs);
+      const autoRelaunchPostUpdate = Boolean(
+        host.isPostUpdateRelaunch &&
+        hostAgeMs < 60000 &&
+        rawCfg.autoRelaunchAfterUpdate !== false
+      );
+      const autoRelaunchBare = Boolean(rawCfg.autoRelaunchBareHost === true);
+      let confirmed = false;
+      if (autoRelaunchPostUpdate || autoRelaunchBare) {
+        confirmed = true;
+        this.log(
+          autoRelaunchPostUpdate
+            ? `[relaunch-guard] Host pid=${host.pid} launched bare after AppImage auto-update; auto-relaunching once with --remote-debugging-port=0`
+            : `[relaunch-guard] Host pid=${host.pid} running without CDP port; auto-relaunching once (autoRelaunchBareHost=true)`
+        );
+      } else {
+        if (typeof this.cdp.recordRelaunchPromptState === 'function') {
+          this.cdp.recordRelaunchPromptState(this.rootDir, host.pid, host.startMs, 'prompted', extraDirs);
+        }
+        this.log(`[relaunch-guard] Host pid=${host.pid} running without CDP port; prompting user once`);
+        const lang = rawCfg.language || rawCfg.lang || 'auto';
+        const promptFn =
+          typeof this._relaunchHooks?.promptUser === 'function'
+            ? this._relaunchHooks.promptUser
+            : typeof this.cdp.promptUserForHostRelaunch === 'function'
+            ? (o) => this.cdp.promptUserForHostRelaunch(o)
+            : async () => false;
+        confirmed = await promptFn({ lang, host });
       }
-      this.log(`[relaunch-guard] Host pid=${host.pid} running without CDP port; prompting user once`);
-      const lang = rawCfg.language || rawCfg.lang || 'auto';
-      const promptFn =
-        typeof this._relaunchHooks?.promptUser === 'function'
-          ? this._relaunchHooks.promptUser
-          : typeof this.cdp.promptUserForHostRelaunch === 'function'
-          ? (o) => this.cdp.promptUserForHostRelaunch(o)
-          : async () => false;
-      const confirmed = await promptFn({ lang, host });
       if (!this.running) return;
       if (!confirmed) {
         if (typeof this.cdp.recordRelaunchPromptState === 'function') {
@@ -11245,7 +11266,13 @@ export class PrismDaemon {
         return;
       }
       if (typeof this.cdp.recordRelaunchPromptState === 'function') {
-        this.cdp.recordRelaunchPromptState(this.rootDir, host.pid, host.startMs, 'yes', extraDirs);
+        this.cdp.recordRelaunchPromptState(
+          this.rootDir,
+          host.pid,
+          host.startMs,
+          autoRelaunchPostUpdate ? 'auto-update-relaunch' : autoRelaunchBare ? 'auto-bare-relaunch' : 'yes',
+          extraDirs
+        );
       }
       const spawnFn =
         typeof this._relaunchHooks?.spawnRelaunch === 'function'
@@ -11382,6 +11409,7 @@ export class PrismDaemon {
 
       this._noPortSinceMs = 0;
       this._hasActiveCdpPort = true;
+      this._lastShortcutResetReason = '';
       const prevActivePort = this._lastActiveCdpPort;
       const portChanged = prevActivePort !== null && prevActivePort !== port;
       this._lastActiveCdpPort = port;

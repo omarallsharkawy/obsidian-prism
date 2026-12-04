@@ -396,3 +396,69 @@ test('tick() evicts stale-port zombie sessions immediately on port change withou
   assert.deepEqual(attachedTargets, ['NEW1'], 'New-port page must attach immediately on the same tick');
   assert.ok(elapsedMs < 500, `Expected instant port-change failover (<500ms), got ${elapsedMs}ms`);
 });
+
+test('relaunch-guard auto-relaunches fresh post-update AppImage hosts without waiting for prompt timeout', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prism-auto-relaunch-'));
+  fs.writeFileSync(
+    path.join(tmpDir, 'cdp.js'),
+    `module.exports = require(${JSON.stringify(path.resolve(import.meta.dirname, '..', 'cdp.js'))});\n`,
+    'utf8'
+  );
+  try {
+    let promptCalls = 0;
+    const spawned = [];
+    const logs = [];
+    const now = Date.now();
+    const daemon = new PrismDaemon({
+      rootDir: tmpDir,
+      portFile: path.join(tmpDir, 'nonexistent-port'),
+      noPortRelaunchThresholdMs: 1000,
+      enabledCheck: () => true,
+      enableAutoUpdateTimer: false,
+      enableStorageGuardTimer: false,
+      silent: true,
+      relaunchHooks: {
+        syncShortcuts: () => ({ patched: [], skipped: [], alreadySet: ['a'], matched: 1 }),
+        detectHost: async () => ({
+          pid: 555111,
+          startMs: now - 12000,
+          exePath: '/home/test/.local/opt/Antigravity.AppImage',
+          hasDebugPortSwitch: false,
+          isPostUpdateRelaunch: true,
+        }),
+        promptUser: async () => {
+          promptCalls += 1;
+          return false;
+        },
+        spawnRelaunch: async (task) => {
+          spawned.push(task);
+          return { spawned: true, method: 'mock' };
+        },
+        stateExtraDirs: [],
+      },
+    });
+    daemon.running = true;
+    daemon.timer = 1;
+    daemon._noPortSinceMs = now - 5000;
+    daemon.log = (msg) => logs.push(msg);
+
+    await daemon._handleMissingCdpPort();
+    assert.equal(promptCalls, 0, 'Fresh post-update AppImage host must skip interactive prompt');
+    assert.equal(spawned.length, 1, 'Fresh post-update AppImage host must auto-relaunch once');
+    assert.equal(spawned[0].hostPid, 555111);
+
+    // Second invocation for same PID must be one-shot deduplicated
+    await daemon._handleMissingCdpPort();
+    assert.equal(spawned.length, 1, 'Auto-relaunch must be strictly one-shot per host PID');
+
+    // Repeated no-port backoff resets must not spam daemon.log
+    daemon._lastShortcutCheckAt = Date.now();
+    daemon._resetShortcutBackoff('no-port');
+    daemon._lastShortcutCheckAt = Date.now();
+    daemon._resetShortcutBackoff('no-port');
+    const resetLogs = logs.filter((l) => l.includes('Reset shortcut backoff (no-port)'));
+    assert.equal(resetLogs.length, 1, 'Repeated no-port backoff resets should log only once');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

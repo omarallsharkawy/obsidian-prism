@@ -1935,6 +1935,19 @@ function parsePosixPsHostCandidates(psStdout, nowMs = Date.now(), opts = null) {
   return list;
 }
 
+function annotateLinuxHostPostUpdate(host) {
+  if (!host || !IS_LINUX || host.hasDebugPortSwitch || !Number.isInteger(host.pid) || host.pid <= 0) {
+    return host;
+  }
+  try {
+    const raw = fs.readFileSync(`/proc/${host.pid}/environ`, 'utf8');
+    if (raw.split('\0').some((entry) => entry === 'APPIMAGE_SILENT_INSTALL=true')) {
+      host.isPostUpdateRelaunch = true;
+    }
+  } catch {}
+  return host;
+}
+
 function detectRunningAntigravityHostSync(opts = {}) {
   const nowMs = Number(opts.nowMs) > 0 ? Number(opts.nowMs) : Date.now();
   if (typeof opts.probeProcesses === 'function') {
@@ -1957,7 +1970,7 @@ function detectRunningAntigravityHostSync(opts = {}) {
       timeout: 3000,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    return selectPrimaryHostCandidate(parsePosixPsHostCandidates(psOut, nowMs, opts), nowMs);
+    return annotateLinuxHostPostUpdate(selectPrimaryHostCandidate(parsePosixPsHostCandidates(psOut, nowMs, opts), nowMs));
   } catch {
     return null;
   }
@@ -2003,7 +2016,7 @@ function detectRunningAntigravityHost(opts = {}) {
           resolve(null);
           return;
         }
-        resolve(selectPrimaryHostCandidate(parsePosixPsHostCandidates(stdout, nowMs, opts), nowMs));
+        resolve(annotateLinuxHostPostUpdate(selectPrimaryHostCandidate(parsePosixPsHostCandidates(stdout, nowMs, opts), nowMs)));
       }
     );
   });
